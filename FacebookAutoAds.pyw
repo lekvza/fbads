@@ -21,20 +21,11 @@ import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, font
 
-# --- ติดตั้ง requests ให้อัตโนมัติถ้ายังไม่มี (รอบแรกที่เปิด) ---
 try:
     import requests
 except ImportError:
     import subprocess, sys
-    try:
-        root = tk.Tk(); root.withdraw()
-        messagebox.showinfo("กำลังติดตั้ง",
-            "เปิดครั้งแรก กำลังติดตั้งส่วนประกอบที่จำเป็น\nรอสักครู่แล้วโปรแกรมจะเปิดขึ้นเอง")
-        root.destroy()
-    except Exception:
-        pass
-    subprocess.run([sys.executable, "-m", "pip", "install", "requests"],
-                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "requests"])
     import requests
 
 API_VERSION = "v21.0"
@@ -43,7 +34,7 @@ GRAPH = f"https://graph.facebook.com/{API_VERSION}"
 # ============================================================
 #  ระบบอัปเดตอัตโนมัติ
 #  เพิ่มเลขเวอร์ชันทุกครั้งที่ปล่อยไฟล์ใหม่ (ผู้สร้างแก้ตรงนี้)
-VERSION = "1.0"
+VERSION = "1.1"
 #  URL ไฟล์ .pyw ล่าสุด (raw) — ผู้สร้างตั้งเอง เช่น GitHub raw
 #  ตัวอย่าง: https://raw.githubusercontent.com/USER/REPO/main/FacebookAutoAds.pyw
 UPDATE_PYW_URL = "https://raw.githubusercontent.com/lekvza/fbads/main/FacebookAutoAds.pyw"
@@ -529,6 +520,13 @@ class App(tk.Tk):
             "งบระดับแคมเปญ CBO (Advantage+)"])
         self.cb_budlevel.current(0); self.cb_budlevel.pack(fill="x", pady=(2, 4))
 
+        # การแชร์งบประมาณของชุดโฆษณา (ใช้เฉพาะงบระดับชุดโฆษณา)
+        self.var_budshare = tk.BooleanVar(value=False)
+        tk.Checkbutton(in2, text="เปิดการแชร์งบประมาณของชุดโฆษณา (แชร์สูงสุด 20%)",
+                       variable=self.var_budshare, bg=CARD, fg=TEXT, selectcolor=CARD2,
+                       activebackground=CARD, activeforeground=TEXT,
+                       font=("Leelawadee UI", 13)).pack(anchor="w", pady=(4, 0))
+
     def _mini(self, parent, label, attr, default, col):
         f = tk.Frame(parent, bg=CARD)
         f.grid(row=0, column=col, sticky="ew", padx=(0, 8) if col == 0 else (8, 0))
@@ -705,6 +703,7 @@ class App(tk.Tk):
             "adv": self.var_adv.get(),
             "optim": self.cb_optim.current(),
             "budlevel": self.cb_budlevel.current(),
+            "budshare": self.var_budshare.get(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
@@ -749,6 +748,7 @@ class App(tk.Tk):
             self.cb_optim.current(d["optim"])
         if isinstance(d.get("budlevel"), int):
             self.cb_budlevel.current(d["budlevel"])
+        if "budshare" in d: self.var_budshare.set(bool(d["budshare"]))
 
     # ---------- อัปเดตอัตโนมัติ ----------
     def check_update(self, silent=False):
@@ -865,37 +865,46 @@ class App(tk.Tk):
         return out
 
     def _post_reports_worker(self, token, acct):
+        step = "เริ่ม"
+        ad_story, ad_adset, post_adsets, budget_of, agg = {}, {}, {}, {}, {}
+        def blank():
+            return {"spend": 0.0, "impr": 0, "clicks": 0, "lclicks": 0, "ads": 0}
         try:
             # 1) แอดทั้งหมด -> map ad_id : story_id (โพสต์) + adset ของแต่ละแอด
+            step = "ดึงรายการแอด (ads)"
             ads = self._paged(f"{acct}/ads", token, {
                 "fields": "id,adset_id,effective_object_story_id,"
                           "creative{effective_object_story_id}",
                 "limit": 200})
-            ad_story, ad_adset = {}, {}
-            post_adsets = {}   # post -> set(adset_id) สำหรับรวมงบไม่ซ้ำ
             for a in ads:
+                if not isinstance(a, dict):
+                    continue
                 sid = a.get("effective_object_story_id") or \
                       (a.get("creative") or {}).get("effective_object_story_id")
-                if sid:
-                    ad_story[a["id"]] = sid
+                aid = a.get("id")
+                if sid and aid:
+                    ad_story[aid] = sid
                     if a.get("adset_id"):
-                        ad_adset[a["id"]] = a["adset_id"]
+                        ad_adset[aid] = a["adset_id"]
                         post_adsets.setdefault(sid, set()).add(a["adset_id"])
             # งบประมาณต่อวันของแต่ละชุดโฆษณา (หน่วยสตางค์ -> บาท)
+            step = "ดึงงบชุดโฆษณา (adsets)"
             adsets = self._paged(f"{acct}/adsets", token,
                                  {"fields": "id,daily_budget", "limit": 200})
-            budget_of = {s["id"]: float(s.get("daily_budget", 0) or 0) / 100
-                         for s in adsets}
+            for s in adsets:
+                if isinstance(s, dict) and s.get("id"):
+                    budget_of[s["id"]] = float(s.get("daily_budget", 0) or 0) / 100
             # 2) insights ระดับแอด -> ad_id : ตัวเลข
+            step = "ดึงผล (insights)"
             ins = self._paged(f"{acct}/insights", token, {
                 "level": "ad", "date_preset": "maximum",
                 "fields": "ad_id,spend,impressions,clicks,inline_link_clicks",
                 "limit": 200})
             # 3) รวมตาม story_id (โพสต์)
-            agg = {}
-            def blank():
-                return {"spend": 0.0, "impr": 0, "clicks": 0, "lclicks": 0, "ads": 0}
+            step = "รวมผล"
             for r in ins:
+                if not isinstance(r, dict):
+                    continue
                 sid = ad_story.get(r.get("ad_id"))
                 if not sid:
                     continue
@@ -904,12 +913,13 @@ class App(tk.Tk):
                 a["impr"] += int(float(r.get("impressions", 0) or 0))
                 a["clicks"] += int(float(r.get("clicks", 0) or 0))
                 a["lclicks"] += int(float(r.get("inline_link_clicks", 0) or 0))
-            # นับจำนวนแอดต่อโพสต์ (รวมที่ยังไม่มี insights)
             for aid, sid in ad_story.items():
                 agg.setdefault(sid, blank())
                 agg[sid]["ads"] += 1
         except Exception as e:
-            return self.after(0, lambda: self.logline(f"โหลดรายงานโพสต์ไม่สำเร็จ: {e}"))
+            msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            return self.after(0, lambda: self.logline(
+                f"โหลดรายงานโพสต์ไม่สำเร็จ (ขั้น: {step}): {msg}"))
 
         def apply():
             for pid, lbl in self.post_reports.items():
@@ -1142,6 +1152,7 @@ class App(tk.Tk):
                 "adv": self.var_adv.get(),
                 "optim": self.cb_optim.get().split(" ")[0],  # "อัตโนมัติ" หรือ CODE
                 "budget_level": "campaign" if self.cb_budlevel.current() == 1 else "adset",
+                "budget_share": self.var_budshare.get(),
             }
         except ValueError:
             messagebox.showerror("ค่าไม่ถูกต้อง", "ตรวจงบ/อายุ ให้เป็นตัวเลข")
@@ -1179,9 +1190,13 @@ class App(tk.Tk):
 
         cbo = cfg.get("budget_level") == "campaign"   # งบระดับแคมเปญ (CBO)
 
+        # แชร์งบชุดโฆษณา ใช้ได้เฉพาะงบระดับชุดโฆษณา (ไม่ใช่ CBO)
+        share_budget = "true" if (cfg.get("budget_share") and not cbo) else "false"
+
         def campaign_params(name):
             p = {"name": name, "objective": cfg["objective"], "status": cfg["status"],
-                 "special_ad_categories": "[]", "is_adset_budget_sharing_enabled": "false"}
+                 "special_ad_categories": "[]",
+                 "is_adset_budget_sharing_enabled": share_budget}
             if cbo:   # ใส่งบที่ระดับแคมเปญ
                 p["daily_budget"] = cfg["budget_minor"]
                 p["bid_strategy"] = "LOWEST_COST_WITHOUT_CAP"
