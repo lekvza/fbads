@@ -34,7 +34,7 @@ GRAPH = f"https://graph.facebook.com/{API_VERSION}"
 # ============================================================
 #  ระบบอัปเดตอัตโนมัติ
 #  เพิ่มเลขเวอร์ชันทุกครั้งที่ปล่อยไฟล์ใหม่ (ผู้สร้างแก้ตรงนี้)
-VERSION = "1.1"
+VERSION = "1.3"
 #  URL ไฟล์ .pyw ล่าสุด (raw) — ผู้สร้างตั้งเอง เช่น GitHub raw
 #  ตัวอย่าง: https://raw.githubusercontent.com/USER/REPO/main/FacebookAutoAds.pyw
 UPDATE_PYW_URL = "https://raw.githubusercontent.com/lekvza/fbads/main/FacebookAutoAds.pyw"
@@ -98,22 +98,38 @@ def get_page_token(user_token, page_id):
 def fetch_posts(token, page_id, limit=150):
     # เพจแบบใหม่ต้องใช้ page token -> ดึงให้อัตโนมัติ
     page_token = get_page_token(token, page_id)
-    posts, url = [], None
-    params = {"fields": "id,message,created_time,permalink_url,full_picture",
-              "limit": min(100, limit)}
+    posts = []
+    after = None
+    page_size = min(25, limit)   # ดึงทีละน้อย ๆ กัน error "ขอข้อมูลเยอะเกิน" (code 1)
+    fields = "id,message,created_time,permalink_url,full_picture"
     while len(posts) < limit:
-        if url:
-            data = requests.get(url, timeout=60).json()
-            if "error" in data:
-                raise RuntimeError(json.dumps(data["error"], ensure_ascii=False))
-        else:
-            data = api_get(f"{page_id}/posts", page_token, params)
+        p = {"fields": fields, "limit": page_size}
+        if after:
+            p["after"] = after
+        try:
+            data = api_get(f"{page_id}/posts", page_token, p)
+        except RuntimeError as e:
+            msg = str(e)
+            # code 1 = เฟสบอกให้ลดปริมาณข้อมูลต่อรอบ -> ลดขนาดแล้วลองใหม่
+            if '"code": 1' in msg or "reduce the amount" in msg:
+                if page_size > 5:
+                    page_size = max(5, page_size // 2)
+                    time.sleep(0.5)
+                    continue
+                # เล็กสุดแล้วยังไม่ไหว -> ตัดฟิลด์รูป (หนักสุด) ออก
+                if "full_picture" in fields:
+                    fields = "id,message,created_time,permalink_url"
+                    page_size = min(25, limit)
+                    time.sleep(0.5)
+                    continue
+            raise
         batch = data.get("data", [])
         if not batch:
             break
         posts.extend(batch)
-        url = data.get("paging", {}).get("next")
-        if not url:
+        paging = data.get("paging", {})
+        after = paging.get("cursors", {}).get("after")
+        if not after or not paging.get("next"):
             break
         time.sleep(0.3)
     return posts[:limit]
@@ -219,6 +235,87 @@ def open_calendar(parent, on_pick, start=None):
     draw()
 
 
+def open_calendar_range(parent, on_pick, start=None):
+    """ปฏิทินเลือกช่วง -> คลิกวันเริ่ม แล้วคลิกวันจบ -> on_pick('YYYY-MM-DD','YYYY-MM-DD')"""
+    win = tk.Toplevel(parent); win.title("เลือกช่วงวันที่"); win.configure(bg=CARD)
+    win.resizable(False, False); win.transient(parent); win.grab_set()
+    cur = {"y": (start or _date.today()).year, "m": (start or _date.today()).month}
+    today = _date.today()
+    sel = {"since": None, "until": None}
+
+    head = tk.Frame(win, bg=CARD); head.pack(fill="x", padx=10, pady=(10, 4))
+    lbl = tk.Label(head, bg=CARD, fg=TEXT, font=("Leelawadee UI", 14, "bold"), width=16)
+    info = tk.Label(win, bg=CARD, fg=ACCENT2, font=("Leelawadee UI", 12),
+                    text="แตะ 'วันเริ่มต้น'")
+    grid = tk.Frame(win, bg=CARD); grid.pack(padx=10, pady=(0, 6))
+
+    def status_text():
+        if not sel["since"]:
+            return "แตะ 'วันเริ่มต้น'"
+        if not sel["until"]:
+            return f"เริ่ม {sel['since']}  →  แตะ 'วันสิ้นสุด'"
+        return f"{sel['since']}  ถึง  {sel['until']}"
+
+    def click(dd):
+        ds = dd.isoformat()
+        if not sel["since"] or sel["until"]:
+            # เริ่มเลือกใหม่
+            sel["since"], sel["until"] = ds, None
+        else:
+            # คลิกครั้งที่สอง
+            if ds < sel["since"]:
+                sel["since"], sel["until"] = ds, None   # ถ้าเลือกย้อน ให้ตั้งเป็นวันเริ่มใหม่
+            else:
+                sel["until"] = ds
+        info.config(text=status_text())
+        draw()
+        if sel["since"] and sel["until"]:
+            win.after(180, lambda: (on_pick(sel["since"], sel["until"]), win.destroy()))
+
+    def draw():
+        for w in grid.winfo_children():
+            w.destroy()
+        lbl.config(text=f"{_cal.month_name[cur['m']]} {cur['y']}")
+        for c, d in enumerate(["จ", "อ", "พ", "พฤ", "ศ", "ส", "อา"]):
+            tk.Label(grid, text=d, bg=CARD, fg=MUTED, width=4,
+                     font=("Leelawadee UI", 11)).grid(row=0, column=c)
+        for r, week in enumerate(_cal.Calendar(firstweekday=0).monthdayscalendar(cur["y"], cur["m"]), 1):
+            for c, day in enumerate(week):
+                if day == 0:
+                    continue
+                dd = _date(cur["y"], cur["m"], day)
+                ds = dd.isoformat()
+                is_future = dd > today
+                in_range = (sel["since"] and sel["until"]
+                            and sel["since"] <= ds <= sel["until"])
+                is_edge = ds in (sel["since"], sel["until"])
+                if is_edge:
+                    bg, fg = ACCENT, "white"
+                elif in_range:
+                    bg, fg = ACCENT2, "white"
+                else:
+                    bg, fg = CARD2, (MUTED if is_future else TEXT)
+                b = tk.Button(grid, text=str(day), width=4, relief="flat",
+                              bg=bg, fg=fg, font=("Leelawadee UI", 11),
+                              state="disabled" if is_future else "normal",
+                              cursor="hand2", command=lambda d=dd: click(d))
+                b.grid(row=r, column=c, padx=1, pady=1)
+
+    def shift(n):
+        m = cur["m"] + n
+        cur["y"] += (m - 1) // 12
+        cur["m"] = (m - 1) % 12 + 1
+        draw()
+
+    tk.Button(head, text="◀", command=lambda: shift(-1), relief="flat", bg=CARD2,
+              fg=TEXT, cursor="hand2").pack(side="left")
+    lbl.pack(side="left", expand=True)
+    tk.Button(head, text="▶", command=lambda: shift(1), relief="flat", bg=CARD2,
+              fg=TEXT, cursor="hand2").pack(side="right")
+    info.pack(pady=(0, 8))
+    draw()
+
+
 # ======================= App =======================
 class App(tk.Tk):
     def __init__(self):
@@ -309,9 +406,9 @@ class App(tk.Tk):
         tk.Button(foot, text="⟳ อัปเดตเดี๋ยวนี้", command=self.refresh_dashboard,
                   relief="flat", bg=CARD2, fg=TEXT, font=("Leelawadee UI", 12),
                   cursor="hand2").pack(side="right", ipadx=6, ipady=2)
-        # เลือกวันที่ดูแดชบอร์ด
-        self.dash_day = None   # วันที่เจาะจง (ปฏิทิน) หรือ None = ใช้ช่วงเวลา
-        tk.Button(foot, text="📅 เลือกวัน", command=self._pick_dash_day,
+        # เลือกช่วงวันที่ดูแดชบอร์ด
+        self.dash_range = None   # (since, until) จากปฏิทิน หรือ None = ใช้ช่วงเวลาสำเร็จรูป
+        tk.Button(foot, text="📅 เลือกช่วงวันที่", command=self._pick_dash_range,
                   relief="flat", bg=CARD2, fg=TEXT, font=("Leelawadee UI", 12),
                   cursor="hand2").pack(side="right", padx=8, ipadx=4, ipady=2)
         self.dash_preset = ttk.Combobox(foot, state="readonly", width=12, values=[
@@ -319,15 +416,15 @@ class App(tk.Tk):
         self.dash_preset.current(0)
         self.dash_preset.pack(side="right", padx=8)
         self.dash_preset.bind("<<ComboboxSelected>>",
-                              lambda e: (setattr(self, "dash_day", None), self.refresh_dashboard()))
+                              lambda e: (setattr(self, "dash_range", None), self.refresh_dashboard()))
         tk.Label(foot, text="ช่วงเวลา:", bg=BG, fg=MUTED,
                  font=("Leelawadee UI", 12)).pack(side="right")
 
-    def _pick_dash_day(self):
-        def picked(ds):
-            self.dash_day = ds
+    def _pick_dash_range(self):
+        def picked(since, until):
+            self.dash_range = (since, until)
             self.refresh_dashboard()
-        open_calendar(self, picked)
+        open_calendar_range(self, picked)
 
     def _auto_dashboard(self):
         """รีเฟรชอัตโนมัติทุก 60 วินาที"""
@@ -343,14 +440,14 @@ class App(tk.Tk):
         pmap = {"วันนี้": "today", "เมื่อวาน": "yesterday",
                 "7 วันล่าสุด": "last_7d", "30 วันล่าสุด": "last_30d"}
         preset = pmap.get(self.dash_preset.get(), "today")
-        threading.Thread(target=self._dash_worker, args=(token, acct, preset, self.dash_day),
+        threading.Thread(target=self._dash_worker, args=(token, acct, preset, self.dash_range),
                          daemon=True).start()
 
-    def _dash_worker(self, token, acct, preset="today", day=None):
+    def _dash_worker(self, token, acct, preset="today", rng=None):
         try:
             params = {"level": "account", "fields": "spend,impressions,reach,clicks"}
-            if day:   # วันเจาะจงจากปฏิทิน
-                params["time_range"] = json.dumps({"since": day, "until": day})
+            if rng:   # ช่วงวันที่จากปฏิทิน
+                params["time_range"] = json.dumps({"since": rng[0], "until": rng[1]})
             else:
                 params["date_preset"] = preset
             ins = api_get(f"{acct}/insights", token, params)
@@ -373,7 +470,8 @@ class App(tk.Tk):
         }
         now = time.strftime("%H:%M:%S")
 
-        period_label = f"วันที่ {day}" if day else self.dash_preset.get()
+        period_label = (f"{rng[0]} ถึง {rng[1]}" if rng
+                        else self.dash_preset.get())
         def apply():
             for k, v in vals.items():
                 self.tiles[k].config(text=v)
